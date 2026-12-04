@@ -9,8 +9,10 @@ LanTransfer - 局域网文件互传工具 (nc 兼容)
 依赖: Python 3.8+, 可选 tkinterdnd2 (拖拽支持)
 """
 
+import hashlib
 import os
 import queue
+import struct
 import socket
 import subprocess
 import sys
@@ -30,6 +32,16 @@ APP_TITLE = "LanTransfer 局域网文件互传 (nc 兼容)"
 DEFAULT_PORT = 1440
 CHUNK_SIZE = 256 * 1024
 RULE_PREFIX = "LanTransfer"
+
+# 断点续传握手协议 (仅双方均勾选续传时启用; 默认关闭以保持 nc 兼容):
+# 接收端 -> 发送端: b"LTRQ" + 本地大小(8字节大端) + 文件头哈希(8字节) = 20 字节
+# 发送端 -> 接收端: b"LTOK"/b"LTRS" + 源文件总大小(8字节大端) = 12 字节
+RESUME_REQ_MAGIC = b"LTRQ"
+RESUME_OK_MAGIC = b"LTOK"
+RESUME_RESET_MAGIC = b"LTRS"
+RESUME_REQ_SIZE = 20
+RESUME_RESP_SIZE = 12
+HEAD_HASH_BYTES = 64 * 1024
 
 
 def is_admin():
@@ -138,14 +150,35 @@ def fmt_size(n):
         n /= 1024.0
 
 
+def _recv_exact(conn, size, timeout=15):
+    """精确读取 size 字节; 对端提前关闭或超时则抛异常."""
+    conn.settimeout(timeout)
+    buf = b""
+    while len(buf) < size:
+        chunk = conn.recv(size - len(buf))
+        if not chunk:
+            raise ConnectionError("连接在对端握手完成前关闭")
+        buf += chunk
+    return buf
+
+
+def _head_hash(path):
+    """文件头哈希: 用于识别部分文件是否与源文件一致 (前 64KB 的 MD5 前 8 字节)."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        h.update(f.read(HEAD_HASH_BYTES))
+    return h.digest()[:8]
+
+
 # ----------------------------------------------------------------------
 # 核心传输逻辑 (与 GUI 解耦, 可独立测试)
 # 模型: 发送端监听, 接收端连接拉取 (与 nc -l < file / nc ip port > file 一致)
 # ----------------------------------------------------------------------
 
-def serve_file(server_sock, path, progress=None, log=None, stop_event=None):
+def serve_file(server_sock, path, progress=None, log=None, stop_event=None, resume=False):
     """在已监听的 socket 上接受一个连接, 将文件字节流发给对端后关闭连接.
 
+    resume=True 时先读取接收端握手, 校验通过后从断点继续发送; 否则保持 nc 兼容裸流.
     返回对端地址 (ip, port); 若用户停止监听则返回 None.
     """
     while True:
@@ -157,37 +190,67 @@ def serve_file(server_sock, path, progress=None, log=None, stop_event=None):
         except socket.timeout:
             continue
     total = os.path.getsize(path)
-    sent = 0
+    offset = 0
     start = time.time()
     if log:
         log("接收方 %s:%d 已连接, 开始发送 %s ..." % (addr[0], addr[1], os.path.basename(path)))
-    conn.settimeout(60)
-    with conn, open(path, "rb") as f:
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise RuntimeError("发送已被用户停止")
-            chunk = f.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            conn.sendall(chunk)
-            sent += len(chunk)
-            if progress:
-                progress(sent, total)
+    try:
+        if resume:
+            req = _recv_exact(conn, RESUME_REQ_SIZE, timeout=15)
+            if req[:4] != RESUME_REQ_MAGIC:
+                raise RuntimeError("断点续传握手失败: 对方可能未启用续传")
+            local_size, peer_hash = struct.unpack(">Q8s", req[4:])
+            head = _head_hash(path)
+            if 0 < local_size <= total and peer_hash == head:
+                offset = local_size
+                conn.sendall(RESUME_OK_MAGIC + struct.pack(">Q", total))
+                if log:
+                    log("断点续传: 从 %s 处继续 (源文件总大小 %s)" % (
+                        fmt_size(offset), fmt_size(total)))
+            else:
+                conn.sendall(RESUME_RESET_MAGIC + struct.pack(">Q", total))
+                if log:
+                    reason = "部分文件大于源文件" if local_size > total else (
+                        "文件头不匹配" if local_size else "无部分文件")
+                    log("从头发送 (%s)" % reason)
+        conn.settimeout(60)
+        sent = offset
+        with open(path, "rb") as f:
+            if offset:
+                f.seek(offset)
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise RuntimeError("发送已被用户停止")
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                conn.sendall(chunk)
+                sent += len(chunk)
+                if progress:
+                    progress(sent, total)
+    finally:
+        conn.close()
     elapsed = max(time.time() - start, 1e-6)
+    transferred = total - offset
     if log:
-        log("发送完成: %s -> %s:%d (%s, 平均 %s/s)" % (
+        log("发送完成: %s -> %s:%d (本次 %s / 总 %s, 平均 %s/s)" % (
             os.path.basename(path), addr[0], addr[1],
-            fmt_size(total), fmt_size(total / elapsed)))
+            fmt_size(transferred), fmt_size(total), fmt_size(transferred / elapsed)))
     return addr
 
 
-def fetch_file(host, port, save_path, progress=None, log=None, stop_event=None):
+def fetch_file(host, port, save_path, progress=None, log=None, stop_event=None, resume=False):
     """主动连接发送端 host:port, 将字节流写入 save_path 直到对端关闭.
 
+    resume=True 时: 保留原文件名, 上报已有部分文件大小与头哈希; 校验通过则追加, 否则覆盖.
+    中断时保留部分文件供下次续传; 非续传模式保持原行为(自动改名 + 异常删除).
     返回实际保存路径.
     """
-    save_path = unique_path(save_path)
+    if not resume:
+        save_path = unique_path(save_path)
     received = 0
+    initial_size = 0
+    total_hint = None
     start = time.time()
     if log:
         log("正在连接发送端 %s:%d ..." % (host, port))
@@ -196,7 +259,25 @@ def fetch_file(host, port, save_path, progress=None, log=None, stop_event=None):
             conn.settimeout(120)
             if log:
                 log("已连接, 开始接收...")
-            with open(save_path, "wb") as f:
+            mode = "wb"
+            if resume:
+                local_size = os.path.getsize(save_path) if os.path.isfile(save_path) else 0
+                head = _head_hash(save_path) if local_size else b"\0" * 8
+                conn.sendall(RESUME_REQ_MAGIC + struct.pack(">Q", local_size) + head)
+                resp = _recv_exact(conn, RESUME_RESP_SIZE, timeout=15)
+                total_hint = struct.unpack(">Q", resp[4:])[0]
+                if resp[:4] == RESUME_OK_MAGIC:
+                    mode = "ab"
+                    received = initial_size = local_size
+                    if log:
+                        log("断点续传: 已有 %s, 从该位置继续" % fmt_size(received))
+                elif resp[:4] == RESUME_RESET_MAGIC:
+                    if log:
+                        log("部分文件不可用, 从头接收")
+                else:
+                    raise RuntimeError("断点续传握手失败: 对方响应无效")
+            conn.settimeout(120)
+            with open(save_path, mode) as f:
                 while True:
                     if stop_event is not None and stop_event.is_set():
                         raise RuntimeError("接收已被用户取消")
@@ -211,16 +292,22 @@ def fetch_file(host, port, save_path, progress=None, log=None, stop_event=None):
                     if progress:
                         progress(received, 0)
     except Exception:
-        # 异常/取消时删除不完整文件, 避免误用
-        try:
-            os.remove(save_path)
-        except OSError:
-            pass
+        # 续传模式保留部分文件供下次继续; 非续传模式删除不完整文件
+        if not resume:
+            try:
+                os.remove(save_path)
+            except OSError:
+                pass
         raise
     elapsed = max(time.time() - start, 1e-6)
+    delta = received - initial_size
     if log:
-        log("接收完成: %s (%s, 平均 %s/s)" % (
-            save_path, fmt_size(received), fmt_size(received / elapsed)))
+        log("接收完成: %s (%s, 本次 %s, 平均 %s/s)" % (
+            save_path, fmt_size(received), fmt_size(delta), fmt_size(delta / elapsed)))
+    if total_hint is not None and received != total_hint:
+        if log:
+            log("警告: 文件总大小 %s 与发送端 %s 不一致, 请核对" % (
+                fmt_size(received), fmt_size(total_hint)))
     return save_path
 
 
@@ -244,13 +331,15 @@ class LanTransferApp(object):
         self.recv_stop = threading.Event()
 
         root.title(APP_TITLE + (" [管理员]" if is_admin() else ""))
-        root.geometry("780x540")
-        root.minsize(740, 520)
+        root.geometry("780x580")
+        root.minsize(740, 550)
 
         self.send_ip_var = tk.StringVar(value="0.0.0.0")
         self.send_port_var = tk.StringVar(value=str(DEFAULT_PORT))
+        self.send_resume_var = tk.BooleanVar(value=False)
         self.recv_host_var = tk.StringVar()
         self.recv_port_var = tk.StringVar(value=str(DEFAULT_PORT))
+        self.recv_resume_var = tk.BooleanVar(value=False)
         self.save_var = tk.StringVar(
             value=os.path.join(os.path.expanduser("~"), "Desktop", "received.bin"))
 
@@ -280,7 +369,9 @@ class LanTransferApp(object):
         frm = ttk.Frame(parent, padding=8)
         frm.pack(fill="both", expand=True)
         ttk.Label(frm, text="本机监听, 等待接收方连接; 发送完成后继续监听 (对方: nc 本机IP 端口 > 文件名)",
-                  foreground="#666").grid(row=9, column=0, columnspan=6, padx=6, pady=(0, 4), sticky="w")
+                  foreground="#666").grid(row=9, column=0, columnspan=4, padx=6, pady=(0, 4), sticky="w")
+        ttk.Checkbutton(frm, text="允许断点续传 (需双方勾选)",
+                        variable=self.send_resume_var).grid(row=9, column=4, columnspan=2, sticky="w")
 
         ttk.Label(frm, text="监听接口:").grid(row=0, column=0, padx=6, pady=6, sticky="e")
         self.ip_combo = ttk.Combobox(frm, textvariable=self.send_ip_var,
@@ -334,7 +425,9 @@ class LanTransferApp(object):
         frm = ttk.Frame(parent, padding=8)
         frm.pack(fill="both", expand=True)
         ttk.Label(frm, text="主动连接发送端拉取文件; 无需防火墙设置 (等同: nc 发送端IP 端口 > 文件名)",
-                  foreground="#666").grid(row=9, column=0, columnspan=7, padx=6, pady=(4, 0), sticky="w")
+                  foreground="#666").grid(row=9, column=0, columnspan=5, padx=6, pady=(4, 0), sticky="w")
+        ttk.Checkbutton(frm, text="断点续传 (保留未完成文件, 需双方勾选)",
+                        variable=self.recv_resume_var).grid(row=9, column=5, columnspan=2, sticky="w")
         ttk.Label(frm, text="发送端 IP:").grid(row=0, column=0, padx=6, pady=6, sticky="e")
         ttk.Entry(frm, textvariable=self.recv_host_var, width=20).grid(row=0, column=1, sticky="w")
         ttk.Label(frm, text="发送端监听端口:").grid(row=0, column=2, padx=6, sticky="e")
@@ -437,13 +530,16 @@ class LanTransferApp(object):
         self.send_btn.configure(state="disabled")
         self.send_stop_btn.configure(state="normal")
         self.send_status.configure(text="等待对方连接...")
+        resume = self.send_resume_var.get()
         self.send_thread = threading.Thread(
-            target=self._send_worker, args=(bind_ip, port, self.send_file), daemon=True)
+            target=self._send_worker, args=(bind_ip, port, self.send_file, resume), daemon=True)
         self.send_thread.start()
         self.log("发送端开始监听 %s:%d, 等待接收方连接 (对方执行: nc 本机IP %d > 文件名)" % (
             bind_ip, port, port))
+        if resume:
+            self.log("断点续传已启用: 仅双方均勾选本工具时可连接, 与 nc 客户端不兼容")
 
-    def _send_worker(self, bind_ip, port, path):
+    def _send_worker(self, bind_ip, port, path, resume=False):
         def progress(sent, total):
             pct = sent * 100.0 / total if total else 0
             self.ui(self.send_progress.configure, {"value": pct})
@@ -458,7 +554,7 @@ class LanTransferApp(object):
             while not self.send_stop.is_set():
                 result = serve_file(self.send_sock, path, progress=progress,
                                     log=lambda m: self.ui(self.log, m),
-                                    stop_event=self.send_stop)
+                                    stop_event=self.send_stop, resume=resume)
                 if result is None:
                     break
                 self.ui(self.send_progress.configure, {"value": 0})
@@ -522,24 +618,29 @@ class LanTransferApp(object):
         self.recv_cancel_btn.configure(state="normal")
         self.recv_progress.start(80)
         self.recv_status.configure(text="连接中...")
+        resume = self.recv_resume_var.get()
         self.recv_thread = threading.Thread(
-            target=self._recv_worker, args=(host, port, save_path), daemon=True)
+            target=self._recv_worker, args=(host, port, save_path, resume), daemon=True)
         self.recv_thread.start()
+        if resume:
+            self.log("断点续传已启用: 保存路径不会被自动改名; 中断后重连同一路径即可继续")
 
-    def _recv_worker(self, host, port, save_path):
+    def _recv_worker(self, host, port, save_path, resume=False):
         def progress(received, _total):
             self.ui(self.recv_status.configure, {"text": "已收 %s" % fmt_size(received)})
 
         try:
             result = fetch_file(host, port, save_path, progress=progress,
-                                log=lambda m: self.ui(self.log, m), stop_event=self.recv_stop)
+                                log=lambda m: self.ui(self.log, m),
+                                stop_event=self.recv_stop, resume=resume)
             if result:
                 self.ui(self.recv_status.configure, {"text": "接收完成"})
         except Exception as e:
             if not self.recv_stop.is_set():
                 self.ui(self.log, "接收失败: %s" % e)
             else:
-                self.ui(self.log, "接收已取消")
+                hint = " (部分文件已保留, 可勾选断点续传继续)" if resume else ""
+                self.ui(self.log, "接收已取消" + hint)
             self.ui(self.recv_status.configure, {"text": "失败/已取消"})
         finally:
             self.ui(self._recv_ui_idle)
