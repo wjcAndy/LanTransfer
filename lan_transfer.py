@@ -170,6 +170,15 @@ def _head_hash(path):
     return h.digest()[:8]
 
 
+def md5_file(path):
+    """流式计算文件 MD5 (32 位十六进制), 内存占用恒定."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 # ----------------------------------------------------------------------
 # 核心传输逻辑 (与 GUI 解耦, 可独立测试)
 # 模型: 发送端监听, 接收端连接拉取 (与 nc -l < file / nc ip port > file 一致)
@@ -191,6 +200,7 @@ def serve_file(server_sock, path, progress=None, log=None, stop_event=None, resu
             continue
     total = os.path.getsize(path)
     offset = 0
+    digest = None
     start = time.time()
     if log:
         log("接收方 %s:%d 已连接, 开始发送 %s ..." % (addr[0], addr[1], os.path.basename(path)))
@@ -213,6 +223,17 @@ def serve_file(server_sock, path, progress=None, log=None, stop_event=None, resu
                     reason = "部分文件大于源文件" if local_size > total else (
                         "文件头不匹配" if local_size else "无部分文件")
                     log("从头发送 (%s)" % reason)
+        # 增量计算完整源文件 MD5; 续传时先补算已跳过的部分
+        hasher = hashlib.md5()
+        if offset:
+            with open(path, "rb") as pre:
+                left = offset
+                while left > 0:
+                    block = pre.read(min(CHUNK_SIZE, left))
+                    if not block:
+                        break
+                    hasher.update(block)
+                    left -= len(block)
         conn.settimeout(60)
         sent = offset
         with open(path, "rb") as f:
@@ -326,6 +347,8 @@ class LanTransferApp(object):
         self.send_stop = threading.Event()
         self.send_sock = None
         self.send_file = ""
+        self.send_md5_cache = ""
+        self._md5_token = 0
 
         self.recv_thread = None
         self.recv_stop = threading.Event()
@@ -337,6 +360,8 @@ class LanTransferApp(object):
         self.send_ip_var = tk.StringVar(value="0.0.0.0")
         self.send_port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.send_resume_var = tk.BooleanVar(value=False)
+        self.send_md5_var = tk.StringVar(value="文件 MD5: 未选择")
+        self.recv_md5_var = tk.StringVar(value="接收文件 MD5: 待接收")
         self.recv_host_var = tk.StringVar()
         self.recv_port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.recv_resume_var = tk.BooleanVar(value=False)
@@ -386,10 +411,12 @@ class LanTransferApp(object):
         self.file_list = tk.Listbox(frm, height=2, activestyle="none")
         self.file_list.grid(row=1, column=0, columnspan=6, padx=6, pady=4, sticky="ew")
         frm.columnconfigure(5, weight=1)
+        ttk.Label(frm, textvariable=self.send_md5_var, foreground="#005a9e",
+                  font=("Consolas", 9)).grid(row=2, column=0, columnspan=6, sticky="w", padx=6)
         drop_text = ("可拖拽文件到上方列表 (一次发送一个文件, 新文件替换旧文件)" if DND_AVAILABLE
                      else "文件列表 (拖拽需安装 tkinterdnd2)")
         ttk.Label(frm, text=drop_text, foreground="#666").grid(
-            row=2, column=0, columnspan=6, sticky="w", padx=6)
+            row=5, column=0, columnspan=6, sticky="w", padx=6, pady=(2, 0))
         if DND_AVAILABLE:
             self.file_list.drop_target_register(DND_FILES)
             self.file_list.dnd_bind("<<Drop>>", self._on_drop)
@@ -436,6 +463,8 @@ class LanTransferApp(object):
         ttk.Entry(frm, textvariable=self.save_var, width=30).grid(row=0, column=5, sticky="ew")
         ttk.Button(frm, text="浏览...", command=self._pick_save).grid(row=0, column=6, padx=6)
         frm.columnconfigure(5, weight=1)
+        ttk.Label(frm, textvariable=self.recv_md5_var, foreground="#005a9e",
+                  font=("Consolas", 9)).grid(row=2, column=0, columnspan=7, sticky="w", padx=6, pady=(2, 0))
 
         self.recv_btn = ttk.Button(frm, text="开始接收", command=self._start_recv)
         self.recv_btn.grid(row=1, column=0, padx=6, pady=6, sticky="w")
@@ -500,6 +529,25 @@ class LanTransferApp(object):
         self.send_file = path
         self.file_list.delete(0, "end")
         self.file_list.insert("end", path)
+        self.send_md5_cache = ""
+        self._md5_token += 1
+        token = self._md5_token
+        self.send_md5_var.set("文件 MD5: 计算中...")
+        self.log("正在计算文件 MD5: %s" % os.path.basename(path))
+
+        def calc():
+            try:
+                digest = md5_file(path)
+            except Exception as e:
+                digest = "计算失败: %s" % e
+            if token == self._md5_token and not self._closing:
+                self.ui(self.send_md5_var.set, "文件 MD5: %s" % digest)
+                if not digest.startswith("计算失败"):
+                    self.send_md5_cache = digest
+                    self.ui(self.log, "文件 MD5 (发送前): %s  [%s]" % (
+                        digest, os.path.basename(path)))
+
+        threading.Thread(target=calc, daemon=True).start()
 
     def _pick_file(self):
         path = filedialog.askopenfilename(title="选择要发送的文件 (单文件)")
@@ -536,6 +584,7 @@ class LanTransferApp(object):
         self.send_thread.start()
         self.log("发送端开始监听 %s:%d, 等待接收方连接 (对方执行: nc 本机IP %d > 文件名)" % (
             bind_ip, port, port))
+        self.log("发送文件 MD5 (传输前): %s" % (self.send_md5_cache or "计算中, 完成后见日志"))
         if resume:
             self.log("断点续传已启用: 仅双方均勾选本工具时可连接, 与 nc 客户端不兼容")
 
@@ -618,6 +667,7 @@ class LanTransferApp(object):
         self.recv_cancel_btn.configure(state="normal")
         self.recv_progress.start(80)
         self.recv_status.configure(text="连接中...")
+        self.recv_md5_var.set("接收文件 MD5: 接收中...")
         resume = self.recv_resume_var.get()
         self.recv_thread = threading.Thread(
             target=self._recv_worker, args=(host, port, save_path, resume), daemon=True)
@@ -634,6 +684,15 @@ class LanTransferApp(object):
                                 log=lambda m: self.ui(self.log, m),
                                 stop_event=self.recv_stop, resume=resume)
             if result:
+                self.ui(self.recv_status.configure, {"text": "计算 MD5..."})
+                try:
+                    digest = md5_file(result)
+                    self.ui(self.recv_md5_var.set, "接收文件 MD5: %s" % digest)
+                    self.ui(self.log, "接收文件 MD5 (接收后): %s  [%s]" % (
+                        digest, os.path.basename(result)))
+                except Exception as e:
+                    self.ui(self.recv_md5_var.set, "接收文件 MD5: 计算失败")
+                    self.ui(self.log, "MD5 计算失败: %s" % e)
                 self.ui(self.recv_status.configure, {"text": "接收完成"})
         except Exception as e:
             if not self.recv_stop.is_set():
